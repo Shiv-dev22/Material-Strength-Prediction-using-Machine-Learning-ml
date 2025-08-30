@@ -1,0 +1,259 @@
+"""
+Material Strength Prediction using Machine Learning
+Data Science & AI Project – Mechanical Engineering
+-----------------------------------------------------
+
+This single script:
+1) Simulates a materials dataset (composition, properties, heat treatment),
+2) Engineers features,
+3) Trains a RandomForest multi-output regressor to predict Sy and Su,
+4) Evaluates with R² and RMSE, saves model/metrics,
+5) Runs a mock real-time inference demo for new alloy compositions.
+"""
+
+import numpy as np
+import pandas as pd
+from datetime import datetime
+from typing import Tuple, Dict
+from sklearn.model_selection import train_test_split
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.multioutput import MultiOutputRegressor
+from sklearn.metrics import r2_score, mean_squared_error
+import joblib, json, time
+
+# --------------------------
+# 1) Simulate Materials Data
+# --------------------------
+def simulate_data(n: int = 2000, seed: int = 42) -> pd.DataFrame:
+    """
+    Create a synthetic dataset of alloy compositions and properties
+    with plausible ranges and correlations to Sy/Su.
+    """
+    rng = np.random.default_rng(seed)
+
+    # Base compositions in wt% (keep sums ~ 100 with Fe as remainder)
+    C = np.abs(rng.normal(0.25, 0.12, n))            # 0.02–0.6 typical steels
+    Mn = np.clip(rng.normal(1.1, 0.4, n), 0.2, 2.2)
+    Cr = np.clip(rng.normal(1.5, 0.8, n), 0.0, 4.0)
+    Ni = np.clip(rng.normal(0.8, 0.6, n), 0.0, 3.0)
+    Mo = np.clip(rng.normal(0.25, 0.15, n), 0.0, 0.8)
+    Si = np.clip(rng.normal(0.3, 0.15, n), 0.0, 0.8)
+    Cu = np.clip(rng.normal(0.2, 0.2, n), 0.0, 0.9)
+
+    # Heat treatment category (annealed, normalized, quenched-tempered)
+    ht_categories = np.array(["annealed", "normalized", "Q&T"])
+    ht_idx = rng.integers(0, len(ht_categories), size=n)
+    HT = ht_categories[ht_idx]
+
+    # Physical/mechanical constants (approximate)
+    density = np.clip(rng.normal(7.85, 0.1, n), 7.6, 8.0)    # g/cc
+    E = np.clip(rng.normal(210, 8, n), 190, 225)             # GPa
+    G = np.clip(E / (2 * (1 + 0.29)) + rng.normal(0, 1.0, n), 70, 90)  # GPa with noise
+
+    # Fe as remainder (for reference)
+    Fe = np.clip(100 - (C + Mn + Cr + Ni + Mo + Si + Cu), 85, 99)
+
+    # Construct a "true" latent relationship for Sy & Su
+    # (Nonlinear + interactions mimicking strengthening effects)
+    base_strength = 200 + 900*C + 40*Mn + 35*Cr + 30*Ni + 80*Mo + 15*Si + 5*Cu
+    precip_term = 120 * np.sqrt(np.clip(Mo*Cr, 0, None))
+    ss_term = 8 * (Mn + Ni + Cu)  # solid solution strengthening
+    ht_boost = np.where(HT == "annealed", -60,
+                np.where(HT == "normalized", +20, +120))  # Q&T strongest
+    size_effect = 0.08 * (E - 200)  # stiffer → slightly stronger
+
+    # Ground-truth (with some noise)
+    Sy_true = base_strength + 0.6*precip_term + 0.7*ss_term + ht_boost + size_effect \
+              + rng.normal(0, 25, n)
+    Su_true = Sy_true + 80 + 0.5*precip_term + rng.normal(0, 20, n)
+
+    # Ensure positive
+    Sy_true = np.clip(Sy_true, 150, 1600)
+    Su_true = np.clip(Su_true, Sy_true + 30, 2000)
+
+    df = pd.DataFrame({
+        "timestamp": [datetime.utcnow().isoformat()] * n,
+        "C_wt": np.round(C, 4),
+        "Mn_wt": np.round(Mn, 4),
+        "Cr_wt": np.round(Cr, 4),
+        "Ni_wt": np.round(Ni, 4),
+        "Mo_wt": np.round(Mo, 4),
+        "Si_wt": np.round(Si, 4),
+        "Cu_wt": np.round(Cu, 4),
+        "Fe_wt": np.round(Fe, 3),
+        "density_gcc": np.round(density, 3),
+        "E_GPa": np.round(E, 2),
+        "G_GPa": np.round(G, 2),
+        "heat_treatment": HT,
+        "Sy_MPa": np.round(Sy_true, 1),
+        "Su_MPa": np.round(Su_true, 1),
+    })
+    return df
+
+
+# --------------------------
+# 2) Feature Engineering
+# --------------------------
+def add_features(df: pd.DataFrame) -> pd.DataFrame:
+    d = df.copy()
+
+    # Encode heat treatment (simple ordinal for this demo)
+    ht_map = {"annealed": 0, "normalized": 1, "Q&T": 2}
+    d["ht_code"] = d["heat_treatment"].map(ht_map).fillna(0).astype(int)
+
+    # Useful metallurgical features
+    # Carbon equivalent (a simplified version)
+    d["C_eq"] = d["C_wt"] + d["Mn_wt"] / 6 + (d["Cr_wt"] + d["Mo_wt"] + d["V_wt"] if "V_wt" in d.columns else 0)/5 \
+                + (d["Ni_wt"] / 15) + (d["Cu_wt"] / 15)
+
+    # If V_wt is not present, replace with zeros to keep column existing
+    if "V_wt" not in d.columns:
+        d["V_wt"] = 0.0
+
+    # Interactions / ratios
+    d["Ni_Cr_ratio"] = (d["Ni_wt"] / (d["Cr_wt"] + 1e-6)).clip(0, 20)
+    d["Mo_C_ratio"] = (d["Mo_wt"] / (d["C_wt"] + 1e-6)).clip(0, 50)
+    d["Mn_Si_sum"] = d["Mn_wt"] + d["Si_wt"]
+    d["strength_index"] = 10*d["C_wt"] + 2*d["Mn_wt"] + 2*d["Cr_wt"] + 3*d["Mo_wt"] + d["Ni_wt"]
+
+    # Drop non-numeric / target cols later, but keep everything for now
+    return d
+
+
+def split_X_y(df_with_feat: pd.DataFrame) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    d = df_with_feat.copy()
+    y = d[["Sy_MPa", "Su_MPa"]]
+    X = d.drop(columns=["Sy_MPa", "Su_MPa", "timestamp", "heat_treatment"])
+    return X, y
+
+
+# --------------------------
+# 3) Train & Save Model
+# --------------------------
+def train_model(df: pd.DataFrame) -> Tuple[MultiOutputRegressor, Dict]:
+    feats = add_features(df)
+    X, y = split_X_y(feats)
+
+    X_train, X_test, y_train, y_test = train_test_split(
+        X, y, test_size=0.2, random_state=42
+    )
+
+    base_rf = RandomForestRegressor(
+        n_estimators=200, max_depth=14, random_state=42
+    )
+    model = MultiOutputRegressor(base_rf)
+    model.fit(X_train, y_train)
+
+    y_pred = model.predict(X_test)
+    r2_sy = r2_score(y_test.iloc[:, 0], y_pred[:, 0])
+    r2_su = r2_score(y_test.iloc[:, 1], y_pred[:, 1])
+    rmse_sy = mean_squared_error(y_test.iloc[:, 0], y_pred[:, 0], squared=False)
+    rmse_su = mean_squared_error(y_test.iloc[:, 1], y_pred[:, 1], squared=False)
+
+    metrics = {
+        "R2_Sy": float(r2_sy),
+        "R2_Su": float(r2_su),
+        "RMSE_Sy": float(rmse_sy),
+        "RMSE_Su": float(rmse_su),
+        "n_train": int(len(X_train)),
+        "n_test": int(len(X_test)),
+        "features": list(X.columns)
+    }
+
+    print("\n=== Model Evaluation ===")
+    print(f"R² (Sy): {metrics['R2_Sy']:.3f}")
+    print(f"R² (Su): {metrics['R2_Su']:.3f}")
+    print(f"RMSE (Sy): {metrics['RMSE_Sy']:.2f} MPa")
+    print(f"RMSE (Su): {metrics['RMSE_Su']:.2f} MPa")
+
+    # Feature importance (average across outputs if available)
+    try:
+        # Average importances across estimators in MultiOutput
+        importances = np.mean([est.feature_importances_ for est in model.estimators_], axis=0)
+        imp = sorted(zip(X.columns, importances), key=lambda x: x[1], reverse=True)[:12]
+        metrics["top_feature_importances"] = [(k, float(v)) for k, v in imp]
+        print("\nTop feature importances:")
+        for k, v in imp:
+            print(f"  {k:20s} {v:.4f}")
+    except Exception as e:
+        print("\n[Info] Could not compute feature importances:", e)
+
+    # Save artifacts
+    joblib.dump(model, "ms_multioutput_model.joblib")
+    feats.to_csv("material_dataset_simulated.csv", index=False)
+    with open("ms_metrics.json", "w") as f:
+        json.dump(metrics, f, indent=2)
+
+    return model, metrics
+
+
+# --------------------------
+# 4) Real-time Inference Demo
+# --------------------------
+def sample_new_alloy(rng: np.random.Generator) -> pd.DataFrame:
+    """Generate one new alloy composition for demo inference."""
+    C = float(np.clip(rng.normal(0.28, 0.1), 0.02, 0.6))
+    Mn = float(np.clip(rng.normal(1.2, 0.3), 0.2, 2.2))
+    Cr = float(np.clip(rng.normal(1.8, 0.6), 0.0, 4.0))
+    Ni = float(np.clip(rng.normal(1.0, 0.5), 0.0, 3.0))
+    Mo = float(np.clip(rng.normal(0.3, 0.1), 0.0, 0.8))
+    Si = float(np.clip(rng.normal(0.35, 0.1), 0.0, 0.8))
+    Cu = float(np.clip(rng.normal(0.25, 0.15), 0.0, 0.9))
+    Fe = float(np.clip(100 - (C + Mn + Cr + Ni + Mo + Si + Cu), 85, 99))
+
+    density = float(np.clip(np.random.normal(7.85, 0.05), 7.7, 7.95))
+    E = float(np.clip(np.random.normal(210, 5), 198, 220))
+    G = float(np.clip(E / (2 * (1 + 0.29)) + np.random.normal(0, 0.8), 72, 83))
+    HT = np.random.choice(["annealed", "normalized", "Q&T"], p=[0.35, 0.35, 0.30])
+
+    row = {
+        "timestamp": datetime.utcnow().isoformat(),
+        "C_wt": round(C, 4),
+        "Mn_wt": round(Mn, 4),
+        "Cr_wt": round(Cr, 4),
+        "Ni_wt": round(Ni, 4),
+        "Mo_wt": round(Mo, 4),
+        "Si_wt": round(Si, 4),
+        "Cu_wt": round(Cu, 4),
+        "Fe_wt": round(Fe, 3),
+        "density_gcc": round(density, 3),
+        "E_GPa": round(E, 2),
+        "G_GPa": round(G, 2),
+        "heat_treatment": HT
+    }
+    return pd.DataFrame([row])
+
+
+def real_time_demo(model, n: int = 10, delay_s: float = 0.1):
+    rng = np.random.default_rng(123)
+    print("\n=== Real-time Alloy Inference Demo ===")
+    for _ in range(n):
+        df_new = sample_new_alloy(rng)
+        feats_new = add_features(df_new)
+        X_new, _ = split_X_y(feats_new.assign(Sy_MPa=np.nan, Su_MPa=np.nan))
+        pred = model.predict(X_new)[0]
+        out = {
+            "timestamp": df_new.loc[0, "timestamp"],
+            "C_wt": df_new.loc[0, "C_wt"],
+            "Mn_wt": df_new.loc[0, "Mn_wt"],
+            "Cr_wt": df_new.loc[0, "Cr_wt"],
+            "Ni_wt": df_new.loc[0, "Ni_wt"],
+            "Mo_wt": df_new.loc[0, "Mo_wt"],
+            "Si_wt": df_new.loc[0, "Si_wt"],
+            "Cu_wt": df_new.loc[0, "Cu_wt"],
+            "HT": df_new.loc[0, "heat_treatment"],
+            "pred_Sy_MPa": round(float(pred[0]), 1),
+            "pred_Su_MPa": round(float(pred[1]), 1),
+            "status": "OK ✅" if pred[0] > 300 else "LOW-STRENGTH ⚠"
+        }
+        print(out)
+        time.sleep(delay_s)
+
+
+# --------------------------
+# 5) Run the Pipeline
+# --------------------------
+if __name__ == "__main__":
+    df = simulate_data()
+    model, metrics = train_model(df)
+    real_time_demo(model, n=12, delay_s=0.1)
